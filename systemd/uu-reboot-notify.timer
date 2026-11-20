@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily check for a pending reboot
+
+[Timer]
+OnCalendar=*-*-* 09:00:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

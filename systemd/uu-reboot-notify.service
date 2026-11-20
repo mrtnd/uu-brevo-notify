@@ -1,0 +1,7 @@
+[Unit]
+Description=Email a reminder while a reboot is pending
+Documentation=file:/usr/local/bin/uu-brevo-notify.sh
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/uu-brevo-notify.sh reboot-check
