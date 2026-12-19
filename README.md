@@ -27,6 +27,46 @@ email only when there is something to report. The reported run is recorded in
 A systemd drop-in runs that check after `apt-daily-upgrade.service` finishes
 (success or failure). A separate daily timer checks the reboot flag.
 
+```mermaid
+flowchart TD
+    subgraph Triggers
+        APT["apt-daily-upgrade.service<br/>ExecStopPost drop-in"]
+        TIMER["uu-reboot-notify.timer<br/>daily, Persistent=true"]
+    end
+
+    subgraph Notify["uu-brevo-notify.sh"]
+        UPDATES["updates"]
+        REBOOT["reboot-check"]
+        ULOG["read latest run from<br/>unattended-upgrades.log"]
+        FLAG{"/run/reboot-required?"}
+        DUE{"new packages or errors?<br/>run not reported yet?"}
+        WAIT{"already notified and<br/>reminder not due?"}
+        BUILD["build email<br/>subject + body"]
+        DELIVER["brevo-alert --subject<br/>body on stdin"]
+        STATE["update state<br/>/var/lib/uu-brevo-notify"]
+        DECISION["log decision or failure<br/>/var/log/uu-brevo-notify.log"]
+    end
+
+    subgraph Shared["brevo-alert (shared delivery)"]
+        CONFIG["read /etc/brevo-alert/brevo.env<br/>600 root:root"]
+        API["Brevo API"]
+        SLOG["append to<br/>/var/log/brevo-alert.log"]
+    end
+
+    APT --> UPDATES --> ULOG --> DUE
+    DUE -->|no| DECISION
+    DUE -->|yes| BUILD
+    TIMER --> REBOOT --> FLAG
+    FLAG -->|no| DECISION
+    FLAG -->|yes| WAIT
+    WAIT -->|yes| DECISION
+    WAIT -->|no| BUILD
+    BUILD --> DELIVER --> CONFIG --> API
+    API --> SLOG
+    DELIVER -->|success| STATE --> DECISION
+    DELIVER -->|failure| DECISION
+```
+
 Delivery is delegated to `brevo-alert`, which reads `/etc/brevo-alert/brevo.env`
 and posts to the Brevo HTTP API; no `sendmail`, `mailx` or SMTP credentials are
 involved. This unit also owns `/run/reboot-required` alerting, so Monit does
