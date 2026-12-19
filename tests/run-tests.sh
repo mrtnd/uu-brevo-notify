@@ -24,22 +24,54 @@ fi
 T="$(mktemp -d "${TMPDIR:-/tmp}/uu-brevo-notify-tests.XXXXXX")" || exit 1
 trap 'rm -rf "$T"' EXIT
 
+# Offline stand-in for the shared brevo-alert command.
+mkdir -p "$T/bin"
+cat > "$T/bin/brevo-alert" <<'EOF'
+#!/usr/bin/env bash
+set -u
+subject=""
+mode="send"
+dry_run=0
+while (( $# )); do
+    case "$1" in
+        --subject) subject=$2; shift 2 ;;
+        --dry-run) dry_run=1; shift ;;
+        --test) mode="test"; shift ;;
+        --config) shift 2 ;;
+        *) echo "stub brevo-alert: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+host=$(hostname -s 2>/dev/null || uname -n)
+host=${host%%.*}
+if [[ $mode == test ]]; then
+    subject="[$host] brevo-alert delivery test"
+    body="Test message from brevo-alert on $host.
+If you received this, the shared Brevo delivery settings work."
+else
+    body=$(cat)
+fi
+if (( dry_run )); then
+    printf '%s\n' "--- DRY RUN: email not sent ---"
+    printf 'To: %s\nSubject: %s\n\n%s\n' "admin@example.com" "$subject" "$body"
+else
+    printf 'stub brevo-alert: sent %s\n' "$subject"
+fi
+EOF
+chmod 755 "$T/bin/brevo-alert"
+
 reset_fixture() {
     rm -rf "${T:?}/state"
     mkdir -p "$T/state"
-    cat > "$T/brevo.conf" <<'EOF'
-BREVO_API_KEY="dummy-key"
-SENDER_EMAIL="sender@example.com"
-SENDER_NAME="debian"
-RECIPIENT_EMAIL="to@example.com"
+    cat > "$T/notify.conf" <<'EOF'
 REBOOT_REMIND_HOURS=0
 EOF
-    chmod 600 "$T/brevo.conf"
+    chmod 600 "$T/notify.conf"
     rm -f "$T/notify.log" "$T/reboot-required" "$T/reboot-required.pkgs"
 }
 
 run_notify() {
-    env UU_BREVO_CONF="$T/brevo.conf" \
+    env BREVO_ALERT_BIN="$T/bin/brevo-alert" \
+        UU_BREVO_CONF="$T/notify.conf" \
         UU_BREVO_STATE_DIR="$T/state" \
         UU_BREVO_LOG="$T/notify.log" \
         UU_BREVO_UU_LOG="$T/uu.log" \
@@ -139,11 +171,29 @@ check "reboot: nothing pending" "no reboot pending" "$(cat "$T/notify.log")"
 
 reset_fixture
 out="$(run_notify test --dry-run)"
-check "test: subject" "uu-brevo-notify test" "$out"
+check "test: subject" "brevo-alert delivery test" "$out"
 
 reset_fixture
 out="$(run_notify bogus 2>&1)"
 check "args: unknown mode rejected" "unknown argument" "$out"
+
+reset_fixture
+rm -f "$T/notify.conf"
+write_upgrade_log
+out="$(run_notify updates --dry-run)"
+check "config: missing tuning config uses defaults" "base-files" "$out"
+
+reset_fixture
+printf 'REBOOT_REMIND_HOURS=not-a-number\n' > "$T/notify.conf"
+chmod 600 "$T/notify.conf"
+out="$(run_notify updates --dry-run 2>&1)"
+check "config: non-integer remind hours rejected" "non-negative integer" "$out"
+
+reset_fixture
+printf 'REBOOT_REMIND_HOURS=0\n' > "$T/notify.conf"
+chmod 644 "$T/notify.conf"
+out="$(run_notify updates --dry-run 2>&1)"
+check "config: loose permissions rejected" "group/world accessible" "$out"
 
 echo
 if (( FAIL )); then

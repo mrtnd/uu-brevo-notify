@@ -1,5 +1,4 @@
-# Local credentials, logs and state — never commit these.
-brevo.conf
+# Local overrides — never commit these.
 *.local.conf
 .env
 .env.*

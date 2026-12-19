@@ -1,7 +1,8 @@
 # uu-brevo-notify
 
-Email alerts for `unattended-upgrades` on Debian/Ubuntu, delivered through the
-[Brevo](https://www.brevo.com/) transactional email API. No local MTA needed.
+Email alerts for `unattended-upgrades` and pending reboots on Debian/Ubuntu,
+delivered through the [Brevo](https://www.brevo.com/) transactional email API
+by the shared `brevo-alert` command. No local MTA needed.
 
 Two alerts:
 
@@ -26,64 +27,66 @@ email only when there is something to report. The reported run is recorded in
 A systemd drop-in runs that check after `apt-daily-upgrade.service` finishes
 (success or failure). A separate daily timer checks the reboot flag.
 
-The script uses `curl` + `jq` to POST to the Brevo API; no `sendmail`, `mailx`
-or SMTP credentials are involved.
+Delivery is delegated to `brevo-alert`, which reads `/etc/brevo-alert/brevo.env`
+and posts to the Brevo HTTP API; no `sendmail`, `mailx` or SMTP credentials are
+involved. This unit also owns `/run/reboot-required` alerting, so Monit does
+not duplicate the reboot check.
 
 ## Requirements
 
 - Debian or Ubuntu with systemd
 - `unattended-upgrades` installed and enabled
-- `curl` and `jq`
-- A Brevo account with a verified sender address and an API key
+- Shared `brevo-alert` on `PATH` (`/usr/local/bin/brevo-alert`) with
+  `/etc/brevo-alert/brevo.env` configured (verified Brevo sender, API key and
+  recipient)
 
 ## Quick start
 
 ```bash
-# 1. Provide the Brevo settings (never committed):
-cp config.example.conf brevo.conf
-chmod 600 brevo.conf
-$EDITOR brevo.conf
+# 1. Install and configure brevo-alert first (credentials live only there):
+#    /usr/local/bin/brevo-alert, /etc/brevo-alert/brevo.env (600 root)
 
 # 2. Preview, then install as root:
 sudo ./install.sh --dry-run
 sudo ./install.sh
 
-# 3. Send a test message:
+# 3. Send a test message through the shared command:
 sudo /usr/local/bin/uu-brevo-notify.sh test
 ```
 
-`install.sh` writes the credentials to `/etc/uu-brevo-notify.conf` (root,
-mode 600) and leaves an existing file untouched. Use
-`--brevo-conf PATH` to read them from somewhere else, e.g. another project's
-config.
+`install.sh` requires `brevo-alert` and installs the notifier, units and an
+optional tuning config `/etc/uu-brevo-notify.conf` (root, mode 600, copied
+from `config.example.conf` only when absent; existing files are left
+untouched). There is no separate credential file for this project.
 
 ## Configuration
 
-`/etc/uu-brevo-notify.conf`:
+`/etc/uu-brevo-notify.conf` is optional and holds tuning only:
 
 ```sh
-BREVO_API_KEY="xkeysib-..."
-SENDER_EMAIL="alerts@example.com"   # must be verified in Brevo
-SENDER_NAME="debian"
-RECIPIENT_EMAIL="admin@example.com"
-
 # Hours between reminders while a reboot stays pending.
 # 0 = notify once per pending reboot.
 REBOOT_REMIND_HOURS=0
 ```
 
-Keep the file mode 600; the script warns when it is readable by others.
+The file is a shell fragment sourced as root. If present it must be a regular
+file owned by root with no group/world permissions (mode 600); an unsafe file
+or a non-integer value is rejected at startup. Missing config uses the default
+`REBOOT_REMIND_HOURS=0`. Brevo credentials (`BREVO_API_KEY`,
+`BREVO_SENDER_EMAIL`, `ALERT_RECIPIENT_EMAIL`, optional `BREVO_SENDER_NAME`)
+live in `/etc/brevo-alert/brevo.env` and are owned by `brevo-alert`.
 
 ## Files installed
 
 | Path | Purpose |
 | --- | --- |
 | `/usr/local/bin/uu-brevo-notify.sh` | the notifier |
-| `/etc/uu-brevo-notify.conf` | Brevo credentials and options (mode 600) |
+| `/etc/uu-brevo-notify.conf` | optional reboot reminder tuning (mode 600) |
 | `/etc/systemd/system/apt-daily-upgrade.service.d/uu-brevo-notify.conf` | hook after unattended upgrades |
 | `/etc/systemd/system/uu-reboot-notify.service` | daily reboot check unit |
 | `/etc/systemd/system/uu-reboot-notify.timer` | daily reboot check timer |
-| `/var/log/uu-brevo-notify.log` | what was sent and when |
+| `/var/log/uu-brevo-notify.log` | decisions: what was scheduled/sent and when |
+| `/var/log/brevo-alert.log` | shared delivery results/failures (owned by `brevo-alert`) |
 | `/var/lib/uu-brevo-notify/` | state: last reported run, last reboot mail |
 
 The timer can be inspected with:
@@ -101,7 +104,8 @@ sudo /usr/local/bin/uu-brevo-notify.sh reboot-check --dry-run
 sudo /usr/local/bin/uu-brevo-notify.sh test
 ```
 
-`--dry-run` prints the message instead of sending it and changes no state.
+`--dry-run` delegates to `brevo-alert --dry-run`, which prints the message
+instead of sending it; no state or shared delivery log is changed.
 
 ## Troubleshooting
 
@@ -111,9 +115,15 @@ journalctl -u uu-reboot-notify.service
 journalctl -u apt-daily-upgrade.service
 ```
 
-- `ERROR: config not found` — `/etc/uu-brevo-notify.conf` is missing.
-- `WARN: Brevo send failed` — the API key, sender verification or network is
-  the usual cause; the API response is logged.
+- `brevo-alert` not found / dependency error — install `brevo-alert` so
+  `/usr/local/bin/brevo-alert` is on `PATH`.
+- `ERROR: config ... must not be group/world accessible` or invalid
+  `REBOOT_REMIND_HOURS` — fix `/etc/uu-brevo-notify.conf` ownership/mode
+  (`root:root`, `600`) or set a non-negative integer.
+- `WARN: brevo-alert delivery failed for ...` — inspect
+  `/var/log/brevo-alert.log` and validate the shared config with
+  `sudo brevo-alert --test --dry-run`; the API key, sender verification or
+  network is the usual cause.
 - No email after an upgrade — check that the run is recorded in
   `/var/log/unattended-upgrades/unattended-upgrades.log` and that the package
   came from `unattended-upgrades`, not a manual `apt install`.
@@ -128,7 +138,7 @@ sudo rm -f /etc/systemd/system/uu-reboot-notify.service \
            /etc/systemd/system/uu-reboot-notify.timer \
            /etc/systemd/system/apt-daily-upgrade.service.d/uu-brevo-notify.conf \
            /usr/local/bin/uu-brevo-notify.sh \
-           /etc/uu-brevo-notify.conf
+           /etc/uu-brevo-notify.conf   # optional tuning only
 sudo rmdir /etc/systemd/system/apt-daily-upgrade.service.d 2>/dev/null
 sudo systemctl daemon-reload
 sudo rm -rf /var/lib/uu-brevo-notify /var/log/uu-brevo-notify.log
@@ -136,11 +146,13 @@ sudo rm -rf /var/lib/uu-brevo-notify /var/log/uu-brevo-notify.log
 
 ## Security notes
 
-- Credentials live only in `/etc/uu-brevo-notify.conf` (root, mode 600) and in
-  the local, git-ignored `brevo.conf` used as an install source.
-- `config.example.conf` contains placeholders only.
+- Brevo credentials live only in `/etc/brevo-alert/brevo.env` (root, mode 600),
+  owned by the shared `brevo-alert` tool. This repo and its
+  `/etc/uu-brevo-notify.conf` contain tuning only; no secrets.
+- `config.example.conf` contains no credentials.
 - Rotate the API key in Brevo if it may have leaked, then update
-  `/etc/uu-brevo-notify.conf` and re-run the test.
+  `/etc/brevo-alert/brevo.env` and re-run the test. The shared command keeps
+  the key out of process arguments.
 - The notifier runs as root (it reads root-only logs and writes `/var/log`).
 
 ## Limitations
@@ -157,8 +169,9 @@ sudo rm -rf /var/lib/uu-brevo-notify /var/log/uu-brevo-notify.log
 ## Development
 
 The test suite runs the notifier in throw-away root user namespaces
-(`unshare -r`) against temporary fixtures; no email is sent and nothing
-outside the temporary directory is touched.
+(`unshare -r`) against temporary fixtures, with a stub `brevo-alert` binary
+passed through `BREVO_ALERT_BIN`; no email is sent and nothing outside the
+temporary directory is touched.
 
 ```bash
 ./tests/run-tests.sh
@@ -174,6 +187,7 @@ For ad-hoc runs, every path can be overridden:
 | `UU_BREVO_UU_LOG` | `/var/log/unattended-upgrades/unattended-upgrades.log` |
 | `UU_BREVO_REBOOT_FILE` | `/var/run/reboot-required` |
 | `UU_BREVO_REBOOT_PKGS_FILE` | `/var/run/reboot-required.pkgs` |
+| `BREVO_ALERT_BIN` | `brevo-alert` |
 
 ## Repository layout
 
@@ -181,7 +195,7 @@ For ad-hoc runs, every path can be overridden:
 .
 ├── install.sh                  installer (idempotent, supports --dry-run)
 ├── uu-brevo-notify.sh          the notifier
-├── config.example.conf         credential template (placeholders only)
+├── config.example.conf         optional tuning template (no credentials)
 ├── systemd/
 │   ├── apt-daily-upgrade.service.d/uu-brevo-notify.conf
 │   ├── uu-reboot-notify.service

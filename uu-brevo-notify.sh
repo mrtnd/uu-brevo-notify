@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
 #
-# uu-brevo-notify.sh — email alerts about unattended-upgrades via the Brevo API.
+# uu-brevo-notify.sh — email alerts about unattended-upgrades through the
+# shared brevo-alert delivery command. Also owns pending-reboot reminders.
 #
 # Two independent checks:
 #   updates       after an unattended-upgrades run: mails the packages that
 #                 were installed (or the errors that occurred)
-#   reboot-check  daily: mails once (or repeatedly) while a reboot is pending
+#   reboot-check  daily: mails once (or repeatedly) while /run/reboot-required
+#                 exists
 #
 # Usage:
 #   uu-brevo-notify.sh updates [--dry-run]
 #   uu-brevo-notify.sh reboot-check [--dry-run]
-#   uu-brevo-notify.sh test
+#   uu-brevo-notify.sh test [--dry-run]
 #
-# Configuration: /etc/uu-brevo-notify.conf   (root only, mode 600)
+# Tuning config: /etc/uu-brevo-notify.conf   (optional, root only, mode 600)
+# Brevo delivery and credentials are owned by brevo-alert:
+#   /usr/local/bin/brevo-alert and /etc/brevo-alert/brevo.env
 # Log:           /var/log/uu-brevo-notify.log
 # State:         /var/lib/uu-brevo-notify/
 #
@@ -29,8 +33,10 @@ UU_LOG="${UU_BREVO_UU_LOG:-/var/log/unattended-upgrades/unattended-upgrades.log}
 REBOOT_FILE="${UU_BREVO_REBOOT_FILE:-/var/run/reboot-required}"
 REBOOT_PKGS_FILE="${UU_BREVO_REBOOT_PKGS_FILE:-/var/run/reboot-required.pkgs}"
 
-# Brevo settings, filled in by load_config().
-BREVO_API_KEY="" ; SENDER_EMAIL="" ; SENDER_NAME="" ; RECIPIENT_EMAIL=""
+# Shared delivery command; override the path for tests with BREVO_ALERT_BIN.
+ALERT_BIN="${BREVO_ALERT_BIN:-brevo-alert}"
+
+# Set by the optional tuning config.
 REBOOT_REMIND_HOURS=0
 
 # Email content, filled in by build_*_email().
@@ -81,8 +87,7 @@ require_command() {
 }
 
 check_dependencies() {
-    require_command jq
-    require_command curl
+    require_command "$ALERT_BIN"
 }
 
 ensure_state_dir() {
@@ -91,21 +96,49 @@ ensure_state_dir() {
 }
 
 load_config() {
-    [[ -f "$CONF_FILE" ]] || die "config not found: $CONF_FILE"
-    # shellcheck source=/dev/null
-    . "$CONF_FILE"
-    : "${BREVO_API_KEY:?BREVO_API_KEY missing in $CONF_FILE}"
-    : "${SENDER_EMAIL:?SENDER_EMAIL missing in $CONF_FILE}"
-    : "${SENDER_NAME:?SENDER_NAME missing in $CONF_FILE}"
-    : "${RECIPIENT_EMAIL:?RECIPIENT_EMAIL missing in $CONF_FILE}"
-    REBOOT_REMIND_HOURS="${REBOOT_REMIND_HOURS:-0}"
-    check_config_permissions
-}
+    REBOOT_REMIND_HOURS=0
 
-check_config_permissions() {
-    local mode
-    mode="$(stat -c '%a' "$CONF_FILE" 2>/dev/null)" || return 0
-    [[ "$mode" == "600" ]] || warn "config $CONF_FILE has mode $mode (recommended: 600)"
+    if [[ ! -e "$CONF_FILE" && ! -L "$CONF_FILE" ]]; then
+        return 0
+    fi
+
+    # The config file is sourced as root: verify it before executing anything.
+    [[ ! -L "$CONF_FILE" ]] || die "config $CONF_FILE must not be a symlink"
+    [[ -f "$CONF_FILE" ]] || die "config $CONF_FILE is not a regular file"
+
+    local info owner mode
+    info="$(stat -c '%u %a' -- "$CONF_FILE" 2>/dev/null)" \
+        || die "cannot stat config: $CONF_FILE"
+    read -r owner mode <<<"$info"
+
+    (( owner == EUID )) \
+        || die "config $CONF_FILE must be owned by uid $EUID (found uid $owner)"
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] \
+        || die "cannot determine permissions of config $CONF_FILE (mode: $mode)"
+    (( (8#$mode & 077) == 0 )) \
+        || die "config $CONF_FILE has insecure mode $mode (must not be group/world accessible; use 600)"
+    [[ -r "$CONF_FILE" ]] || die "cannot read config: $CONF_FILE"
+
+    # Restore runtime options so config assignments cannot override them.
+    local keep_mode=$MODE keep_dry_run=$DRY_RUN keep_alert_bin=$ALERT_BIN
+    local keep_state=$STATE_DIR keep_log=$LOG_FILE keep_uu_log=$UU_LOG
+    local keep_reboot_file=$REBOOT_FILE keep_reboot_pkgs=$REBOOT_PKGS_FILE
+
+    # shellcheck source=/dev/null
+    . "$CONF_FILE" || die "cannot read config: $CONF_FILE"
+
+    MODE=$keep_mode
+    DRY_RUN=$keep_dry_run
+    ALERT_BIN=$keep_alert_bin
+    STATE_DIR=$keep_state
+    LOG_FILE=$keep_log
+    UU_LOG=$keep_uu_log
+    REBOOT_FILE=$keep_reboot_file
+    REBOOT_PKGS_FILE=$keep_reboot_pkgs
+
+    REBOOT_REMIND_HOURS="${REBOOT_REMIND_HOURS:-0}"
+    [[ "$REBOOT_REMIND_HOURS" =~ ^[0-9]+$ ]] \
+        || die "config REBOOT_REMIND_HOURS must be a non-negative integer"
 }
 
 # ---------------------------------------------------------------- state -----
@@ -167,41 +200,22 @@ reboot_packages() {
 }
 
 # ---------------------------------------------------------------- email -----
-# Builds the Brevo payload with jq (handles JSON escaping, incl. newlines).
-send_brevo_email() {
-    local subject="$1" body="$2" payload response rc
-
-    payload="$(jq -nc \
-        --arg name "$SENDER_NAME" \
-        --arg sender "$SENDER_EMAIL" \
-        --arg to "$RECIPIENT_EMAIL" \
-        --arg subject "$subject" \
-        --arg body "$body" \
-        '{sender:{name:$name,email:$sender},to:[{email:$to}],subject:$subject,textContent:$body}')" \
-        || { warn "jq failed to build the Brevo payload"; return 1; }
-
-    response="$(curl -sS --max-time 20 \
-        -X POST "https://api.brevo.com/v3/smtp/email" \
-        -H "accept: application/json" \
-        -H "api-key: $BREVO_API_KEY" \
-        -H "content-type: application/json" \
-        -d "$payload" 2>&1)"; rc=$?
-
-    if (( rc == 0 )) && [[ "$response" == *'"messageId"'* ]]; then
-        return 0
-    fi
-    warn "Brevo send failed (curl rc=$rc): $response"
-    return 1
-}
-
 deliver() {
-    local subject="$1" body="$2"
+    local subject="$1" body="$2" rc
+
     if (( DRY_RUN )); then
-        printf '%s\n' "--- DRY RUN: email not sent ---"
-        printf 'To: %s\nSubject: %s\n\n%s\n' "$RECIPIENT_EMAIL" "$subject" "$body"
+        printf '%s\n' "$body" | "$ALERT_BIN" --subject "$subject" --dry-run
+        rc=$?
+    else
+        printf '%s\n' "$body" | "$ALERT_BIN" --subject "$subject"
+        rc=$?
+    fi
+
+    if (( rc == 0 )); then
         return 0
     fi
-    send_brevo_email "$subject" "$body"
+    warn "brevo-alert delivery failed for '$subject' (rc=$rc)"
+    return 1
 }
 
 build_updates_email() {
@@ -259,15 +273,6 @@ $(sed 's/^/  /' <<<"${pkg_list:-(none listed)}")
 Apply the pending changes with:  sudo reboot
 
 (Automatic message from uu-brevo-notify.sh — log: $LOG_FILE)"
-}
-
-build_test_email() {
-    email_subject="[$(short_hostname)] uu-brevo-notify test"
-    email_body="Test message from uu-brevo-notify.sh on $(short_hostname).
-
-If you received this, the Brevo API settings in $CONF_FILE work.
-
-$(date '+%Y-%m-%d %H:%M:%S')"
 }
 
 # ---------------------------------------------------------------- checks ----
@@ -351,12 +356,14 @@ cmd_reboot_check() {
 }
 
 cmd_test() {
-    build_test_email
-    if deliver "$email_subject" "$email_body"; then
+    local -a args=(--test)
+
+    (( DRY_RUN )) && args+=(--dry-run)
+    if "$ALERT_BIN" "${args[@]}"; then
         if (( DRY_RUN )); then
-            log "test email to $RECIPIENT_EMAIL; dry-run, no email"
+            log "brevo-alert test dry-run; no email"
         else
-            log "test email sent to $RECIPIENT_EMAIL"
+            log "brevo-alert test sent"
         fi
     else
         log "test email FAILED"
@@ -370,7 +377,7 @@ main() {
     require_root
     load_config
     ensure_state_dir
-    (( DRY_RUN )) || check_dependencies
+    check_dependencies
 
     case "$MODE" in
         updates)      cmd_updates ;;

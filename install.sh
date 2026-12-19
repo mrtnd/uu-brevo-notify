@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 #
-# install.sh — install uu-brevo-notify.sh: Brevo email alerts for
-# unattended-upgrades (package installs and pending reboots).
+# install.sh — install uu-brevo-notify.sh: alerts for unattended-upgrades
+# package installs/errors and pending-reboot reminders.
 #
 # Usage:
-#   sudo ./install.sh [--dry-run] [--brevo-conf PATH]
+#   sudo ./install.sh [--dry-run]
 #
 # Options:
-#   --dry-run           show the actions, change nothing
-#   --brevo-conf PATH   read Brevo settings from PATH
-#                       (default: ./brevo.conf next to this script)
+#   --dry-run    show the actions, change nothing
 #
-set -u
-set -o pipefail
+# Prerequisite: the shared brevo-alert command must already be installed and
+# configured (https://github.com/mrtnd/brevo-alert). Brevo credentials live
+# only in /etc/brevo-alert/brevo.env; this installer does not handle them.
+#
+set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -21,8 +22,8 @@ TARGET_CONF="/etc/uu-brevo-notify.conf"
 TARGET_STATE_DIR="/var/lib/uu-brevo-notify"
 TARGET_UNIT_DIR="/etc/systemd/system"
 DROPIN_DIR="$TARGET_UNIT_DIR/apt-daily-upgrade.service.d"
+ALERT_BIN="${BREVO_ALERT_BIN:-/usr/local/bin/brevo-alert}"
 
-BREVO_CONF=""
 DRY_RUN=0
 
 say() { printf '%s\n' "$*"; }
@@ -45,10 +46,9 @@ parse_args() {
     while (( $# )); do
         case "$1" in
             --dry-run|-n) DRY_RUN=1 ;;
-            --brevo-conf)
-                shift
-                [[ -n "${1:-}" ]] || die "--brevo-conf needs a path"
-                BREVO_CONF="$1"
+            -h|--help)
+                say "Usage: $(basename "$0") [--dry-run]"
+                exit 0
                 ;;
             *) die "unknown argument: $1" ;;
         esac
@@ -62,6 +62,8 @@ require_root() {
 
 check_prerequisites() {
     command -v systemctl >/dev/null 2>&1 || die "systemctl not found; systemd is required"
+    command -v "$ALERT_BIN" >/dev/null 2>&1 \
+        || die "shared delivery command not found: $ALERT_BIN (install and configure https://github.com/mrtnd/brevo-alert first)"
     [[ -f "$SRC_DIR/uu-brevo-notify.sh" ]] || die "missing $SRC_DIR/uu-brevo-notify.sh"
     bash -n "$SRC_DIR/uu-brevo-notify.sh" || die "syntax error in uu-brevo-notify.sh"
 
@@ -70,36 +72,6 @@ check_prerequisites() {
                 systemd/apt-daily-upgrade.service.d/uu-brevo-notify.conf; do
         [[ -f "$SRC_DIR/$unit" ]] || die "missing $SRC_DIR/$unit"
     done
-}
-
-resolve_brevo_conf() {
-    [[ -n "$BREVO_CONF" ]] && return 0
-    [[ -f "$SRC_DIR/brevo.conf" ]] && BREVO_CONF="$SRC_DIR/brevo.conf"
-    return 0
-}
-
-load_brevo_values() {
-    [[ -r "$BREVO_CONF" ]] || die "cannot read Brevo config: $BREVO_CONF"
-    # shellcheck source=/dev/null
-    . "$BREVO_CONF"
-    : "${BREVO_API_KEY:?BREVO_API_KEY missing in $BREVO_CONF}"
-    : "${SENDER_EMAIL:?SENDER_EMAIL missing in $BREVO_CONF}"
-    : "${SENDER_NAME:?SENDER_NAME missing in $BREVO_CONF}"
-    : "${RECIPIENT_EMAIL:?RECIPIENT_EMAIL missing in $BREVO_CONF}"
-}
-
-prepare_credentials() {
-    if [[ -e "$TARGET_CONF" ]]; then
-        say "Using existing $TARGET_CONF"
-        return 0
-    fi
-    [[ -n "$BREVO_CONF" ]] || die "no Brevo settings: pass --brevo-conf PATH, or create $TARGET_CONF from config.example.conf"
-    load_brevo_values
-}
-
-# Escape a value so it can be written inside double quotes in the config.
-escape_value() {
-    printf '%s' "$1" | sed 's/[\\"$`]/\\&/g'
 }
 
 # --------------------------------------------------------------- install ----
@@ -114,36 +86,13 @@ install_state_dir() {
 }
 
 install_config() {
-    [[ -e "$TARGET_CONF" ]] && return 0
-
-    say "Writing $TARGET_CONF from $BREVO_CONF (mode 600)"
-    local key sender name recipient
-    key="$(escape_value "$BREVO_API_KEY")"
-    sender="$(escape_value "$SENDER_EMAIL")"
-    name="$(escape_value "$SENDER_NAME")"
-    recipient="$(escape_value "$RECIPIENT_EMAIL")"
-
-    if (( DRY_RUN )); then
-        say "DRY-RUN: would write $TARGET_CONF"
+    if [[ -e "$TARGET_CONF" || -L "$TARGET_CONF" ]]; then
+        say "Keeping existing $TARGET_CONF"
         return 0
     fi
 
-    (
-        umask 077
-        cat > "$TARGET_CONF" <<EOF
-# Brevo settings for uu-brevo-notify.sh (root only).
-
-BREVO_API_KEY="$key"
-SENDER_EMAIL="$sender"
-SENDER_NAME="$name"
-RECIPIENT_EMAIL="$recipient"
-
-# Hours between reminders while a reboot stays pending.
-# 0 = notify once per pending reboot.
-REBOOT_REMIND_HOURS=0
-EOF
-    ) || die "cannot write $TARGET_CONF"
-    chmod 600 "$TARGET_CONF"
+    say "Installing tuning config $TARGET_CONF (mode 600)"
+    run install -m 600 -o root -g root "$SRC_DIR/config.example.conf" "$TARGET_CONF"
 }
 
 install_units() {
@@ -184,16 +133,22 @@ print_next_steps() {
     say ""
     say "Done. Installed:"
     say "  $TARGET_SCRIPT   notifier"
-    say "  $TARGET_CONF   Brevo credentials (mode 600)"
+    say "  $TARGET_CONF   reboot tuning (mode 600)"
     say "  $DROPIN_DIR/uu-brevo-notify.conf   runs after apt-daily-upgrade"
     say "  $TARGET_UNIT_DIR/uu-reboot-notify.{service,timer}   daily reboot check"
     say ""
+    say "Brevo credentials and transport are provided by the shared brevo-alert"
+    say "command (/etc/brevo-alert/brevo.env)."
+    say ""
     say "Verify with:"
+    say "  sudo /usr/local/bin/brevo-alert --test --dry-run"
+    say "  sudo $TARGET_SCRIPT test --dry-run"
     say "  sudo $TARGET_SCRIPT test"
     say ""
     say "Inspect later with:"
     say "  systemctl list-timers uu-reboot-notify.timer"
     say "  tail -n 50 /var/log/uu-brevo-notify.log"
+    say "  tail -n 50 /var/log/brevo-alert.log"
 }
 
 # ------------------------------------------------------------------ main ----
@@ -201,8 +156,6 @@ main() {
     parse_args "$@"
     require_root
     check_prerequisites
-    resolve_brevo_conf
-    prepare_credentials
 
     install_script
     install_state_dir
